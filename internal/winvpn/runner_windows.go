@@ -100,7 +100,19 @@ func (r *Runner) StartOpenVPN(ctx context.Context, srv core.Server, connectTimeo
 		return err
 	}
 
-	args := []string{"--config", ovpnFile, "--windows-driver", "wintun", "--verb", "3"}
+	args := []string{
+		"--config", ovpnFile,
+		"--windows-driver", "wintun",
+		"--connect-timeout", "8",
+		"--connect-retry", "1", "2",
+		"--connect-retry-max", "2",
+		"--resolv-retry", "2",
+		"--hand-window", "12",
+		"--verb", "3",
+	}
+	if sanitized.Proto != "tcp" {
+		args = append(args, "--fast-io")
+	}
 	cmd := exec.Command(ovpnExe, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

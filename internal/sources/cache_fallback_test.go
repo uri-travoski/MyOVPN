@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -65,5 +66,42 @@ func TestFetchAllCacheFallbackAndMirrors(t *testing.T) {
 	}
 	if len(res.Servers) != 1 || res.Servers[0].ID != "cached-jp-1" {
 		t.Fatalf("expected cached server fallback, got %+v", res.Servers)
+	}
+}
+
+func TestFetchAllConcurrentPreservesOrder(t *testing.T) {
+	tmp := t.TempDir()
+	importDir := filepath.Join(tmp, "imported")
+	if err := os.MkdirAll(importDir, 0o755); err != nil {
+		t.Fatalf("mkdir importDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(importDir, "local-us.ovpn"), []byte("client\ndev tun\nproto udp\nremote 198.51.100.44 1194\n"), 0o600); err != nil {
+		t.Fatalf("write ovpn: %v", err)
+	}
+
+	csvSample, err := os.ReadFile(filepath.Join("testdata", "vpngate_sample.csv"))
+	if err != nil {
+		t.Fatalf("read csv sample: %v", err)
+	}
+	ovpnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(csvSample)
+	}))
+	defer ovpnSrv.Close()
+
+	res := FetchAll(
+		context.Background(),
+		ovpnSrv.Client(),
+		[]string{"imported", "custom_url"},
+		map[string]bool{"imported": true, "custom_url": true},
+		[]string{ovpnSrv.URL + "/list.csv"},
+		importDir,
+		filepath.Join(tmp, "cache.json"),
+		true,
+	)
+	if len(res.Servers) < 2 {
+		t.Fatalf("expected servers from both imported and custom_url concurrently, got %d (errs=%v)", len(res.Servers), res.Errors)
+	}
+	if res.Servers[0].Source != "imported" {
+		t.Fatalf("expected imported first per sourceOrder, got %s", res.Servers[0].Source)
 	}
 }

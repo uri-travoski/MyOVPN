@@ -3,10 +3,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +32,7 @@ type EventSink interface {
 // Controller implements the server list, ranking, connection, health-check, and failover loop.
 type Controller struct {
 	mu          sync.Mutex
+	refreshMu   sync.Mutex
 	cfg         *config.Config
 	cfgPath     string
 	cachePath   string
@@ -52,6 +56,7 @@ type Controller struct {
 	winRun    *winvpn.Runner
 	sink      EventSink
 	logf      func(string, ...any)
+	goodIPs   map[string]time.Time
 	opCancel  context.CancelFunc
 	checkNow  chan struct{}
 	retryStop chan struct{}
@@ -79,6 +84,7 @@ func New(cfg *config.Config, cfgPath, cachePath, nmRegistryPath string, sink Eve
 		winRun:    winvpn.NewRunner(onLog),
 		sink:      sink,
 		logf:      logf,
+		goodIPs:   make(map[string]time.Time),
 		checkNow:  make(chan struct{}, 1),
 	}
 	return c
@@ -167,14 +173,37 @@ func (c *Controller) emitStatus() {
 
 // Refresh reloads server lists from enabled sources (or cache on total failure).
 func (c *Controller) Refresh(ctx context.Context, force bool) core.StatusSnapshot {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	if !force {
+		c.mu.Lock()
+		hasServers := len(c.servers) > 0
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		if hasServers {
+			return snap
+		}
+	}
+
+	c.mu.Lock()
+	sourceOrder := append([]string(nil), c.cfg.SourceOrder...)
+	enabled := make(map[string]bool, len(c.cfg.EnabledSources))
+	for k, v := range c.cfg.EnabledSources {
+		enabled[k] = v
+	}
+	customURLs := append([]string(nil), c.cfg.CustomURLs...)
+	importDir := c.cfg.ImportDir
+	c.mu.Unlock()
+
 	c.logf("refreshing server list (force=%v)", force)
 	res := sources.FetchAll(
 		ctx,
-		&http.Client{Timeout: 25 * time.Second},
-		c.cfg.SourceOrder,
-		c.cfg.EnabledSources,
-		c.cfg.CustomURLs,
-		c.cfg.ImportDir,
+		&http.Client{Timeout: 10 * time.Second},
+		sourceOrder,
+		enabled,
+		customURLs,
+		importDir,
 		c.cachePath,
 		force,
 	)
@@ -385,6 +414,7 @@ func (c *Controller) runFailoverLoop(ctx context.Context, cc, preferredServerID 
 					return
 				}
 				c.logf("candidate %s (%s) failed: %v", srv.ID, srv.IP, err)
+				c.clearGoodIP(srv.IP)
 				c.blacklist.Add(srv.IP, time.Now())
 				c.stopTunnelOnly(context.Background(), mode, cc, i)
 				if mode == "system-wide" && runtime.GOOS == "linux" {
@@ -394,6 +424,7 @@ func (c *Controller) runFailoverLoop(ctx context.Context, cc, preferredServerID 
 			}
 
 			// Connected & initial health check passed!
+			c.recordGoodIP(srv.IP)
 			refetchAttempts = 0
 			allCandidatesFailed = false
 			c.mu.Lock()
@@ -409,6 +440,7 @@ func (c *Controller) runFailoverLoop(ctx context.Context, cc, preferredServerID 
 				return
 			}
 			c.logf("server %s lost health: %s", srv.IP, reason)
+			c.clearGoodIP(srv.IP)
 			c.blacklist.Add(srv.IP, time.Now())
 			c.stopTunnelOnly(context.Background(), mode, cc, i)
 			if mode == "system-wide" && runtime.GOOS == "linux" {
@@ -430,6 +462,129 @@ func (c *Controller) runFailoverLoop(ctx context.Context, cc, preferredServerID 
 	}
 }
 
+func (c *Controller) recordGoodIP(ip string) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.goodIPs == nil {
+		c.goodIPs = make(map[string]time.Time)
+	}
+	c.goodIPs[ip] = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *Controller) clearGoodIP(ip string) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.goodIPs, ip)
+	c.mu.Unlock()
+}
+
+func (c *Controller) isGoodIP(ip string, now time.Time) bool {
+	c.mu.Lock()
+	t, ok := c.goodIPs[strings.TrimSpace(ip)]
+	c.mu.Unlock()
+	return ok && now.Sub(t) < 2*time.Hour
+}
+
+// probeAndRankPool runs a fast concurrent TCP reachability/RTT pre-check on top candidates
+// while keeping UDP servers eligible (since tls-auth drops unauthenticated UDP probes).
+func (c *Controller) probeAndRankPool(ctx context.Context, pool []core.Server, maxCand int) []core.Server {
+	if len(pool) <= 1 {
+		return pool
+	}
+	if maxCand < 1 {
+		maxCand = 3
+	}
+
+	type probeInfo struct {
+		srv       core.Server
+		idx       int
+		tcpOK     bool
+		tcpFailed bool
+		rtt       time.Duration
+		good      bool
+		isUDP     bool
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+
+	results := make([]probeInfo, len(pool))
+	var wg sync.WaitGroup
+	now := time.Now()
+
+	for i, s := range pool {
+		proto := strings.ToLower(strings.TrimSpace(s.Proto))
+		isUDP := proto != "tcp"
+		results[i] = probeInfo{
+			srv:   s,
+			idx:   i,
+			good:  c.isGoodIP(s.IP, now),
+			isUDP: isUDP,
+		}
+		if !isUDP && strings.TrimSpace(s.IP) != "" && s.Port != nil && *s.Port > 0 {
+			wg.Add(1)
+			go func(slot int, ip string, port int) {
+				defer wg.Done()
+				addr := net.JoinHostPort(ip, strconv.Itoa(port))
+				start := time.Now()
+				d := net.Dialer{Timeout: 1100 * time.Millisecond}
+				conn, err := d.DialContext(probeCtx, "tcp4", addr)
+				if err == nil {
+					_ = conn.Close()
+					results[slot].tcpOK = true
+					results[slot].rtt = time.Since(start)
+				} else {
+					results[slot].tcpFailed = true
+				}
+			}(i, strings.TrimSpace(s.IP), *s.Port)
+		}
+	}
+	wg.Wait()
+
+	sort.SliceStable(results, func(a, b int) bool {
+		ia, ib := results[a], results[b]
+		// 1. Push unreachable TCP servers to the back so dead IPs don't burn ConnectTimeoutSec
+		if ia.tcpFailed != ib.tcpFailed {
+			return !ia.tcpFailed
+		}
+		// 2. Prefer servers known to have connected cleanly recently
+		if ia.good != ib.good {
+			return ia.good
+		}
+		// 3. Between two reachable TCP servers, prefer lower live RTT (when difference is clear)
+		if ia.tcpOK && ib.tcpOK {
+			if ia.rtt != ib.rtt {
+				return ia.rtt < ib.rtt
+			}
+		}
+		// 4. Preserve original ranked score order, with slight UDP edge when scores tie
+		if ia.srv.Score != ib.srv.Score {
+			return ia.srv.Score > ib.srv.Score
+		}
+		if ia.isUDP != ib.isUDP {
+			return ia.isUDP
+		}
+		return ia.idx < ib.idx
+	})
+
+	limit := maxCand
+	if limit > len(results) {
+		limit = len(results)
+	}
+	out := make([]core.Server, limit)
+	for i := 0; i < limit; i++ {
+		out[i] = results[i].srv
+	}
+	return out
+}
+
 func (c *Controller) prepareCandidates(ctx context.Context, cc, preferredID string) []core.Server {
 	c.mu.Lock()
 	opts := core.FilterOptions{
@@ -440,9 +595,19 @@ func (c *Controller) prepareCandidates(ctx context.Context, cc, preferredID stri
 	if maxCand < 3 {
 		maxCand = 3
 	}
-	cands := core.TopCandidates(c.servers, cc, maxCand, opts, c.blacklist, time.Now())
 
-	if preferredID != "" {
+	var cands []core.Server
+	if preferredID == "" {
+		poolSize := maxCand * 2
+		if poolSize < 8 {
+			poolSize = 8
+		}
+		pool := core.TopCandidates(c.servers, cc, poolSize, opts, c.blacklist, time.Now())
+		c.mu.Unlock()
+		cands = c.probeAndRankPool(ctx, pool, maxCand)
+		c.mu.Lock()
+	} else {
+		cands = core.TopCandidates(c.servers, cc, maxCand, opts, c.blacklist, time.Now())
 		found := -1
 		for i, s := range cands {
 			if s.ID == preferredID {
@@ -470,7 +635,9 @@ func (c *Controller) prepareCandidates(ctx context.Context, cc, preferredID stri
 	c.mu.Unlock()
 
 	if mode == "system-wide" && runtime.GOOS == "linux" && len(cands) > 0 {
-		_, _ = c.nmMgr.SyncCandidates(ctx, cc, cands)
+		// Sync only slot 1 immediately so nmcli connect starts right away; other slots sync lazily on failover.
+		_ = c.nmMgr.CleanupStale(ctx, cc, len(cands))
+		_ = c.nmMgr.SyncSlot(ctx, cc, 1, cands[0])
 	}
 	return cands
 }
@@ -491,6 +658,9 @@ func (c *Controller) connectAndVerify(ctx context.Context, mode, cc string, slot
 			return err
 		}
 	default:
+		if slotIdx > 0 {
+			_ = c.nmMgr.SyncSlot(ctx, cc, slotIdx+1, srv)
+		}
 		prof := nm.ProfileNameFor(cc, slotIdx+1)
 		if err := c.nmMgr.Up(ctx, prof, timeout); err != nil {
 			return err
@@ -503,13 +673,15 @@ func (c *Controller) connectAndVerify(ctx context.Context, mode, cc string, slot
 	}
 
 	checkTimeout := time.Duration(c.cfg.HealthCheckTimeoutSec) * time.Second
-	if err := health.Check(ctx, c.cfg.HealthCheckURL, checkTimeout, netnsName); err != nil {
-		return fmt.Errorf("initial health check: %w", err)
+	if checkTimeout <= 0 {
+		checkTimeout = 8 * time.Second
 	}
+	geoURL := ""
 	if c.cfg.GeoIPCheckEnabled {
-		if err := health.CheckGeoIP(ctx, c.cfg.GeoIPURL, cc, checkTimeout, netnsName); err != nil {
-			return fmt.Errorf("geoip check: %w", err)
-		}
+		geoURL = c.cfg.GeoIPURL
+	}
+	if err := health.CheckAll(ctx, c.cfg.HealthCheckURL, geoURL, cc, checkTimeout, netnsName); err != nil {
+		return fmt.Errorf("initial health check: %w", err)
 	}
 	return nil
 }

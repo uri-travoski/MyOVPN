@@ -7,6 +7,8 @@ import com.myovpn.app.model.CountrySummary
 import com.myovpn.app.model.Server
 import com.myovpn.app.model.flagEmoji
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,9 +63,14 @@ class ServerRepository(private val context: Context) {
         val merged = mutableListOf<Server>()
         var primaryLabel = ""
 
-        val vg = runCatching { fetchVPNGate("https://www.vpngate.net/api/iphone/", "vpngate", "VG") }.getOrNull()
-        if (!vg.isNullOrEmpty()) {
-            merged.addAll(vg)
+        val (vgPrimary, vb) = coroutineScope {
+            val vgJob = async { runCatching { fetchVPNGate("https://www.vpngate.net/api/iphone/", "vpngate", "VG") }.getOrNull() }
+            val vbJob = async { runCatching { fetchVPNBook() }.getOrNull() }
+            vgJob.await() to vbJob.await()
+        }
+
+        if (!vgPrimary.isNullOrEmpty()) {
+            merged.addAll(vgPrimary)
             primaryLabel = "VPN Gate"
         } else {
             for (mirror in vpngateMirrors) {
@@ -76,7 +83,6 @@ class ServerRepository(private val context: Context) {
             }
         }
 
-        val vb = runCatching { fetchVPNBook() }.getOrNull()
         if (!vb.isNullOrEmpty()) {
             merged.addAll(vb)
             if (primaryLabel.isEmpty()) primaryLabel = "VPNBook"

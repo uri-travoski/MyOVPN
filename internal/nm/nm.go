@@ -58,20 +58,7 @@ func (m *Manager) SyncCandidates(ctx context.Context, countryCode string, candid
 		candidates = candidates[:m.MaxProfiles]
 	}
 
-	desiredNames := make(map[string]bool, len(candidates))
-	for i := range candidates {
-		desiredNames[ProfileNameFor(countryCode, i+1)] = true
-	}
-
-	// FR-11: Delete any myovpn-* profile that is not part of this candidate set.
-	existing, err := m.ListManagedProfiles(ctx)
-	if err == nil {
-		for _, name := range existing {
-			if !desiredNames[name] {
-				_ = m.DeleteProfile(ctx, name)
-			}
-		}
-	}
+	_ = m.CleanupStale(ctx, countryCode, len(candidates))
 
 	tmpDir, err := os.MkdirTemp("", "myovpn-nm-*")
 	if err != nil {
@@ -82,26 +69,9 @@ func (m *Manager) SyncCandidates(ctx context.Context, countryCode string, candid
 	var records []ProfileRecord
 	for i, srv := range candidates {
 		profName := ProfileNameFor(countryCode, i+1)
-		// Replace existing slot cleanly so stale server IP/config never lingers
-		_ = m.DeleteProfile(ctx, profName)
-
-		sanitized, err := ovpn.SanitizeAndValidate(srv.OVPNText, ovpn.SanitizeOptions{
-			ExpectedIP:       srv.IP,
-			ExpectedHostname: srv.Hostname,
-		})
-		if err != nil {
+		if err := m.syncSlotInDir(ctx, tmpDir, profName, srv); err != nil {
 			continue
 		}
-
-		ovpnFile := filepath.Join(tmpDir, profName+".ovpn")
-		if err := os.WriteFile(ovpnFile, []byte(sanitized.ConfigText), 0o600); err != nil {
-			continue
-		}
-
-		if err := m.importProfile(ctx, profName, ovpnFile, srv); err != nil {
-			continue
-		}
-
 		records = append(records, ProfileRecord{
 			ProfileName: profName,
 			ServerID:    srv.ID,
@@ -112,6 +82,56 @@ func (m *Manager) SyncCandidates(ctx context.Context, countryCode string, candid
 
 	_ = m.saveRegistry(records)
 	return records, nil
+}
+
+// CleanupStale removes any `myovpn-*` profiles outside the active slot set for countryCode.
+func (m *Manager) CleanupStale(ctx context.Context, countryCode string, maxSlots int) error {
+	desiredNames := make(map[string]bool, maxSlots)
+	for i := 0; i < maxSlots; i++ {
+		desiredNames[ProfileNameFor(countryCode, i+1)] = true
+	}
+	existing, err := m.ListManagedProfiles(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range existing {
+		if !desiredNames[name] {
+			_ = m.DeleteProfile(ctx, name)
+		}
+	}
+	return nil
+}
+
+// SyncSlot imports or replaces a single 1-based candidate slot profile on demand.
+func (m *Manager) SyncSlot(ctx context.Context, countryCode string, slot int, srv core.Server) error {
+	tmpDir, err := os.MkdirTemp("", "myovpn-nm-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	profName := ProfileNameFor(countryCode, slot)
+	return m.syncSlotInDir(ctx, tmpDir, profName, srv)
+}
+
+func (m *Manager) syncSlotInDir(ctx context.Context, tmpDir, profName string, srv core.Server) error {
+	// Replace existing slot cleanly so stale server IP/config never lingers
+	_ = m.DeleteProfile(ctx, profName)
+
+	sanitized, err := ovpn.SanitizeAndValidate(srv.OVPNText, ovpn.SanitizeOptions{
+		ExpectedIP:       srv.IP,
+		ExpectedHostname: srv.Hostname,
+	})
+	if err != nil {
+		return err
+	}
+
+	ovpnFile := filepath.Join(tmpDir, profName+".ovpn")
+	if err := os.WriteFile(ovpnFile, []byte(sanitized.ConfigText), 0o600); err != nil {
+		return err
+	}
+
+	return m.importProfile(ctx, profName, ovpnFile, srv)
 }
 
 func (m *Manager) importProfile(ctx context.Context, profName, ovpnFile string, srv core.Server) error {

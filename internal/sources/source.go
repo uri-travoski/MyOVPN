@@ -27,6 +27,7 @@ type FetchResult struct {
 }
 
 // FetchAll fetches servers according to sourceOrder and enabled flags, caching to cachePath.
+// Independent sources are fetched concurrently to minimize cold-start latency.
 // VPN Gate mirrors are skipped unless the primary VPN Gate source fails.
 func FetchAll(
 	ctx context.Context,
@@ -39,7 +40,7 @@ func FetchAll(
 	forceRefresh bool,
 ) FetchResult {
 	if client == nil {
-		client = &http.Client{Timeout: 25 * time.Second}
+		client = &http.Client{Timeout: 10 * time.Second}
 	}
 	now := time.Now()
 
@@ -64,11 +65,16 @@ func FetchAll(
 		"custom_url":      NewCustomURLsSource(customURLs),
 	}
 
-	var merged []core.Server
-	var usedNames []string
-	errs := make(map[string]error)
-	vpngateOK := false
+	type fetchOutcome struct {
+		id      string
+		name    string
+		servers []core.Server
+		err     error
+	}
 
+	// Build ordered primary sources (excluding cache and conditional vpngate_mirrors).
+	var primaryIDs []string
+	mirrorsEnabled := false
 	for _, id := range sourceOrder {
 		if id == "cache" {
 			continue
@@ -76,25 +82,76 @@ func FetchAll(
 		if on, exists := enabled[id]; exists && !on {
 			continue
 		}
-		if id == "vpngate_mirrors" && vpngateOK {
-			// PRD: Use mirrors only when #1 is unreachable
+		if id == "vpngate_mirrors" {
+			mirrorsEnabled = true
 			continue
 		}
-		src, ok := registry[id]
-		if !ok {
+		if _, ok := registry[id]; ok {
+			primaryIDs = append(primaryIDs, id)
+		}
+	}
+
+	outcomes := make([]fetchOutcome, len(primaryIDs))
+	fetchCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	var wgDone = make(chan struct{})
+	go func() {
+		defer close(wgDone)
+		type slotRes struct {
+			idx int
+			res fetchOutcome
+		}
+		ch := make(chan slotRes, len(primaryIDs))
+		for i, id := range primaryIDs {
+			i, id := i, id
+			src := registry[id]
+			go func() {
+				srvs, err := src.Fetch(fetchCtx, client)
+				ch <- slotRes{
+					idx: i,
+					res: fetchOutcome{id: id, name: src.Name(), servers: srvs, err: err},
+				}
+			}()
+		}
+		for range primaryIDs {
+			r := <-ch
+			outcomes[r.idx] = r.res
+		}
+	}()
+	<-wgDone
+
+	var merged []core.Server
+	var usedNames []string
+	errs := make(map[string]error)
+	vpngateOK := false
+
+	for _, o := range outcomes {
+		if o.err != nil {
+			errs[o.id] = o.err
 			continue
 		}
-		servers, err := src.Fetch(ctx, client)
-		if err != nil {
-			errs[id] = err
-			continue
-		}
-		if len(servers) > 0 {
-			if id == "vpngate" {
+		if len(o.servers) > 0 {
+			if o.id == "vpngate" {
 				vpngateOK = true
 			}
-			merged = append(merged, servers...)
-			usedNames = append(usedNames, src.Name())
+			merged = append(merged, o.servers...)
+			usedNames = append(usedNames, o.name)
+		}
+	}
+
+	// PRD: Use VPN Gate mirrors only when primary #1 is unreachable/empty.
+	if mirrorsEnabled && !vpngateOK {
+		if src, ok := registry["vpngate_mirrors"]; ok {
+			mirrorCtx, mirrorCancel := context.WithTimeout(ctx, 10*time.Second)
+			srvs, err := src.Fetch(mirrorCtx, client)
+			mirrorCancel()
+			if err != nil {
+				errs["vpngate_mirrors"] = err
+			} else if len(srvs) > 0 {
+				merged = append(merged, srvs...)
+				usedNames = append(usedNames, src.Name())
+			}
 		}
 	}
 

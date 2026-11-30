@@ -124,6 +124,7 @@ func (s trayEventSink) OnStatus(_ core.StatusSnapshot) {}
 func NewInProcessBackend(cfg *config.Config, cfgPath string, logf func(string, ...any)) *InProcessBackend {
 	ctrl := controller.New(cfg, cfgPath, config.CacheServersPath(), controller.DefaultRegistryPath(), trayEventSink{}, logf)
 	ctrl.StartupCleanup(context.Background())
+	go ctrl.Refresh(context.Background(), false)
 	return &InProcessBackend{ctrl: ctrl, cfg: cfg, path: cfgPath}
 }
 

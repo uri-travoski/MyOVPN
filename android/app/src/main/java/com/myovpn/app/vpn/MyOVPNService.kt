@@ -22,12 +22,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -115,14 +120,19 @@ class MyOVPNService : VpnService() {
                     cachedServers = repo.fetchServers(force = false).servers
                 }
 
-                var candidates = repo.rankForCountry(cachedServers, countryCode).take(3)
-                if (!preferred.isNullOrBlank()) {
-                    val found = candidates.firstOrNull { it.id == preferred }
+                var candidates = if (preferred.isNullOrBlank()) {
+                    val pool = repo.rankForCountry(cachedServers, countryCode).take(6)
+                    probeAndOrderCandidates(pool).take(3)
+                } else {
+                    val base = repo.rankForCountry(cachedServers, countryCode).take(3)
+                    val found = base.firstOrNull { it.id == preferred }
                         ?: cachedServers.firstOrNull { it.id == preferred }
-                    if (found != null) {
-                        candidates = (listOf(found) + candidates.filter { it.id != found.id }).take(3)
-                    }
                     preferred = null
+                    if (found != null) {
+                        (listOf(found) + base.filter { it.id != found.id }).take(3)
+                    } else {
+                        base
+                    }
                 }
 
                 if (candidates.isEmpty()) {
@@ -203,8 +213,8 @@ class MyOVPNService : VpnService() {
             client.startTunnel(srv.ovpnText, srv.username, srv.password)
         }.apply { start() }
 
-        val connected = withTimeoutOrNull(20_000L) {
-            runCatching { connectedFuture.get(20, TimeUnit.SECONDS) }.getOrDefault(false)
+        val connected = withTimeoutOrNull(14_000L) {
+            runCatching { connectedFuture.get(14, TimeUnit.SECONDS) }.getOrDefault(false)
         } ?: false
 
         if (!connected) {
@@ -229,6 +239,46 @@ class MyOVPNService : VpnService() {
         }
         thread.join(1500)
         return true
+    }
+
+    private suspend fun probeAndOrderCandidates(pool: List<Server>): List<Server> {
+        if (pool.size <= 1) return pool
+        return coroutineScope {
+            data class ProbeResult(
+                val srv: Server,
+                val idx: Int,
+                val tcpFailed: Boolean,
+                val tcpRttMs: Long,
+                val isUdp: Boolean
+            )
+            val checked = pool.mapIndexed { idx, srv ->
+                async(Dispatchers.IO) {
+                    val isUdp = !srv.proto.equals("tcp", ignoreCase = true)
+                    val p = srv.port
+                    if (!isUdp && srv.ip.isNotBlank() && p != null && p > 0) {
+                        val t0 = System.nanoTime()
+                        val ok = runCatching {
+                            Socket().use { s ->
+                                s.connect(InetSocketAddress(srv.ip, p), 1100)
+                            }
+                            true
+                        }.getOrDefault(false)
+                        val rtt = (System.nanoTime() - t0) / 1_000_000L
+                        ProbeResult(srv, idx, tcpFailed = !ok, tcpRttMs = if (ok) rtt else Long.MAX_VALUE, isUdp = false)
+                    } else {
+                        ProbeResult(srv, idx, tcpFailed = false, tcpRttMs = Long.MAX_VALUE, isUdp = true)
+                    }
+                }
+            }.awaitAll()
+
+            checked.sortedWith(
+                compareBy<ProbeResult> { it.tcpFailed }
+                    .thenBy { it.tcpRttMs }
+                    .thenByDescending { it.srv.score }
+                    .thenBy { !it.isUdp }
+                    .thenBy { it.idx }
+            ).map { it.srv }
+        }
     }
 
     private fun disconnectAndStop() {

@@ -36,6 +36,23 @@ const (
 
 var dhcpDNSRegex = regexp.MustCompile(`dhcp-option\s+DNS\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)`)
 
+var (
+	nsInitMu      sync.Mutex
+	nsInitialized bool
+)
+
+func isNSInitialized() bool {
+	nsInitMu.Lock()
+	defer nsInitMu.Unlock()
+	return nsInitialized
+}
+
+func setNSInitialized(v bool) {
+	nsInitMu.Lock()
+	nsInitialized = v
+	nsInitMu.Unlock()
+}
+
 // Runner manages the `myovpn` network namespace, kill switch, and OpenVPN process.
 type Runner struct {
 	mu       sync.Mutex
@@ -87,50 +104,46 @@ func EnsureNamespace(ctx context.Context, serverIP string, serverPort int, proto
 		}
 	}
 
-	// Create netns if missing
-	if !Exists() {
-		if out, err := runCmd(ctx, "ip", "netns", "add", config.NetnsName); err != nil {
-			return fmt.Errorf("ip netns add: %v (%s)", err, out)
+	// Fast-path: if namespace, veth, and host NAT rules are already up, only update the /32 route + ns kill-switch.
+	_, vethErr := os.Stat("/sys/class/net/" + HostVeth)
+	if !Exists() || vethErr != nil || !isNSInitialized() {
+		// Create netns if missing
+		if !Exists() {
+			if out, err := runCmd(ctx, "ip", "netns", "add", config.NetnsName); err != nil {
+				return fmt.Errorf("ip netns add: %v (%s)", err, out)
+			}
 		}
-	}
 
-	// Ensure loopback is up inside namespace
-	_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "link", "set", "lo", "up")
+		// Ensure loopback is up inside namespace
+		_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "link", "set", "lo", "up")
 
-	// Disable IPv6 inside namespace to prevent IPv6 leaks
-	_, _ = runCmd(ctx, "ip", "netns", "exec", config.NetnsName, "sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1")
-	_, _ = runCmd(ctx, "ip", "netns", "exec", config.NetnsName, "sysctl", "-q", "-w", "net.ipv6.conf.default.disable_ipv6=1")
+		// Disable IPv6 inside namespace to prevent IPv6 leaks
+		_, _ = runCmd(ctx, "ip", "netns", "exec", config.NetnsName, "sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1")
+		_, _ = runCmd(ctx, "ip", "netns", "exec", config.NetnsName, "sysctl", "-q", "-w", "net.ipv6.conf.default.disable_ipv6=1")
 
-	// Recreate veth pair if either side is missing
-	if _, err := runCmd(ctx, "ip", "link", "show", HostVeth); err != nil {
-		_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "link", "del", NetnsVeth)
-		if out, err := runCmd(ctx, "ip", "link", "add", HostVeth, "type", "veth", "peer", "name", NetnsVeth, "netns", config.NetnsName); err != nil {
-			return fmt.Errorf("create veth pair: %v (%s)", err, out)
+		// Recreate veth pair if either side is missing
+		if _, err := runCmd(ctx, "ip", "link", "show", HostVeth); err != nil {
+			_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "link", "del", NetnsVeth)
+			if out, err := runCmd(ctx, "ip", "link", "add", HostVeth, "type", "veth", "peer", "name", NetnsVeth, "netns", config.NetnsName); err != nil {
+				return fmt.Errorf("create veth pair: %v (%s)", err, out)
+			}
 		}
-	}
 
-	// Configure host side
-	_, _ = runCmd(ctx, "ip", "addr", "replace", HostIP+"/24", "dev", HostVeth)
-	if out, err := runCmd(ctx, "ip", "link", "set", HostVeth, "up"); err != nil {
-		return fmt.Errorf("host veth up: %v (%s)", err, out)
-	}
+		// Configure host side
+		_, _ = runCmd(ctx, "ip", "addr", "replace", HostIP+"/24", "dev", HostVeth)
+		if out, err := runCmd(ctx, "ip", "link", "set", HostVeth, "up"); err != nil {
+			return fmt.Errorf("host veth up: %v (%s)", err, out)
+		}
 
-	// Configure namespace side
-	_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "addr", "replace", NetnsIP+"/24", "dev", NetnsVeth)
-	if out, err := runCmd(ctx, "ip", "-n", config.NetnsName, "link", "set", NetnsVeth, "up"); err != nil {
-		return fmt.Errorf("netns veth up: %v (%s)", err, out)
-	}
+		// Configure namespace side
+		_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "addr", "replace", NetnsIP+"/24", "dev", NetnsVeth)
+		if out, err := runCmd(ctx, "ip", "-n", config.NetnsName, "link", "set", NetnsVeth, "up"); err != nil {
+			return fmt.Errorf("netns veth up: %v (%s)", err, out)
+		}
 
-	// Only a /32 route to the VPN server IP via host veth (NO default route on veth!)
-	_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "route", "flush", "table", "main", "dev", NetnsVeth)
-	_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "route", "replace", "10.200.200.0/24", "dev", NetnsVeth)
-	if out, err := runCmd(ctx, "ip", "-n", config.NetnsName, "route", "replace", serverIP+"/32", "via", HostIP, "dev", NetnsVeth); err != nil {
-		return fmt.Errorf("netns server route: %v (%s)", err, out)
-	}
-
-	// Host IP forwarding + NAT + Docker-compatible FORWARD allow
-	_, _ = runCmd(ctx, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
-	hostNFT := fmt.Sprintf(`
+		// Host IP forwarding + NAT + Docker-compatible FORWARD allow
+		_, _ = runCmd(ctx, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
+		hostNFT := fmt.Sprintf(`
 table ip myovpn_host
 delete table ip myovpn_host
 table ip myovpn_host {
@@ -145,18 +158,27 @@ table ip myovpn_host {
 	}
 }
 `, HostVeth, HostVeth, SubnetCIDR, HostVeth)
-	if out, err := runCmdStdin(ctx, hostNFT, "nft", "-f", "-"); err != nil {
-		return fmt.Errorf("host nftables: %v (%s)", err, out)
+		if out, err := runCmdStdin(ctx, hostNFT, "nft", "-f", "-"); err != nil {
+			return fmt.Errorf("host nftables: %v (%s)", err, out)
+		}
+
+		// Ensure iptables FORWARD does not drop packets when Docker sets FORWARD policy DROP
+		if _, err := exec.LookPath("iptables"); err == nil {
+			if _, err := runCmd(ctx, "iptables", "-C", "FORWARD", "-i", HostVeth, "-j", "ACCEPT"); err != nil {
+				_, _ = runCmd(ctx, "iptables", "-I", "FORWARD", "1", "-i", HostVeth, "-j", "ACCEPT")
+			}
+			if _, err := runCmd(ctx, "iptables", "-C", "FORWARD", "-o", HostVeth, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"); err != nil {
+				_, _ = runCmd(ctx, "iptables", "-I", "FORWARD", "1", "-o", HostVeth, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT")
+			}
+		}
+		setNSInitialized(true)
 	}
 
-	// Ensure iptables FORWARD does not drop packets when Docker sets FORWARD policy DROP
-	if _, err := exec.LookPath("iptables"); err == nil {
-		if _, err := runCmd(ctx, "iptables", "-C", "FORWARD", "-i", HostVeth, "-j", "ACCEPT"); err != nil {
-			_, _ = runCmd(ctx, "iptables", "-I", "FORWARD", "1", "-i", HostVeth, "-j", "ACCEPT")
-		}
-		if _, err := runCmd(ctx, "iptables", "-C", "FORWARD", "-o", HostVeth, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"); err != nil {
-			_, _ = runCmd(ctx, "iptables", "-I", "FORWARD", "1", "-o", HostVeth, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT")
-		}
+	// Only a /32 route to the VPN server IP via host veth (NO default route on veth!)
+	_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "route", "flush", "table", "main", "dev", NetnsVeth)
+	_, _ = runCmd(ctx, "ip", "-n", config.NetnsName, "route", "replace", "10.200.200.0/24", "dev", NetnsVeth)
+	if out, err := runCmd(ctx, "ip", "-n", config.NetnsName, "route", "replace", serverIP+"/32", "via", HostIP, "dev", NetnsVeth); err != nil {
+		return fmt.Errorf("netns server route: %v (%s)", err, out)
 	}
 
 	// Strict kill-switch nftables inside namespace
@@ -266,8 +288,21 @@ func (r *Runner) StartOpenVPN(ctx context.Context, srv core.Server, connectTimeo
 		return err
 	}
 
-	cmd := exec.Command("ip", "netns", "exec", config.NetnsName,
-		"openvpn", "--config", ovpnFile, "--redirect-gateway", "def1", "--verb", "3")
+	ovpnArgs := []string{
+		"netns", "exec", config.NetnsName,
+		"openvpn", "--config", ovpnFile,
+		"--redirect-gateway", "def1",
+		"--connect-timeout", "8",
+		"--connect-retry", "1", "2",
+		"--connect-retry-max", "2",
+		"--resolv-retry", "2",
+		"--hand-window", "12",
+		"--verb", "3",
+	}
+	if sanitized.Proto != "tcp" {
+		ovpnArgs = append(ovpnArgs, "--fast-io")
+	}
+	cmd := exec.Command("ip", ovpnArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdout, err := cmd.StdoutPipe()
@@ -395,6 +430,7 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 
 // CleanupAll idempotently removes all per-app namespace, veth, and nftables artifacts.
 func CleanupAll(ctx context.Context) error {
+	setNSInitialized(false)
 	_, _ = runCmd(ctx, "nft", "delete", "table", "ip", "myovpn_host")
 	if _, err := exec.LookPath("iptables"); err == nil {
 		_, _ = runCmd(ctx, "iptables", "-D", "FORWARD", "-i", HostVeth, "-j", "ACCEPT")

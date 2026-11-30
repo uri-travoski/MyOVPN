@@ -16,7 +16,7 @@ android {
         applicationId = "com.myovpn.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10107
+        versionCode = 10108
         versionName = appVersionName
 
         ndk {

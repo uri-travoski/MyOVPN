@@ -136,6 +136,8 @@ func runDaemonLoop(ctx context.Context) error {
 	defer ln.Close()
 	logger.Printf("MyOVPN helper %s listening", version.Version)
 
+	go ctrl.Refresh(ctx, false)
+
 	go power.WatchResumeAndNetwork(ctx, func(reason string) {
 		logger.Printf("power/network event: %s", reason)
 		ctrl.TriggerHealthCheck()

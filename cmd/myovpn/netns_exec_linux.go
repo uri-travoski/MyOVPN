@@ -16,6 +16,8 @@ import (
 func runNetnsHTTP(args []string) int {
 	fs := flag.NewFlagSet("_netns-http", flag.ExitOnError)
 	targetURL := fs.String("url", "", "URL to fetch")
+	geoURL := fs.String("geoip-url", "", "Optional GeoIP check URL")
+	expectedCC := fs.String("expected-cc", "", "Expected GeoIP country code")
 	timeoutStr := fs.String("timeout", "8s", "Request timeout")
 	printBody := fs.Bool("body", false, "Print response body")
 	_ = fs.Parse(args)
@@ -28,7 +30,7 @@ func runNetnsHTTP(args []string) int {
 		timeout = 8 * time.Second
 	}
 	if *printBody {
-		body, err := health.DoHTTPGetBody(nilCtx(), *targetURL, timeout)
+		body, err := health.DoHTTPGetBodyIPv4(nilCtx(), *targetURL, timeout)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -36,9 +38,20 @@ func runNetnsHTTP(args []string) int {
 		fmt.Print(body)
 		return 0
 	}
-	if err := health.DoHTTPGet(nilCtx(), *targetURL, timeout); err != nil {
+	if err := health.DoHTTPGetIPv4(nilCtx(), *targetURL, timeout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	if *geoURL != "" && *expectedCC != "" {
+		body, err := health.DoHTTPGetBodyIPv4(nilCtx(), *geoURL, timeout)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "geoip:", err)
+			return 1
+		}
+		if err := health.VerifyGeoIPBody(body, *expectedCC); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
 	return 0
 }
